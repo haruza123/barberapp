@@ -1,13 +1,33 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { Alert } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Session } from '@supabase/supabase-js';
 import { supabase } from '../config/supabase';
 import { Profile, Outlet } from '../types';
+import { hasPermission, Permission } from '../constants/permissions';
+import { staffSessionService } from '../services/staffSessionService';
+
+function generateUUID(): string {
+  if (typeof crypto !== 'undefined' && typeof (crypto as any).randomUUID === 'function') {
+    return (crypto as any).randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 interface AuthContextType {
   user: Profile | null;
   outlet: Outlet | null;
+  outlets: Outlet[];
   session: Session | null;
   loading: boolean;
+  switchingOutlet: boolean;
+  needsOnboarding: boolean;
+  onboardingDismissed: boolean;
+  dismissOnboarding: () => void;
   login: (email: string, pw: string) => Promise<{ error: string | null }>;
   registerOwner: (
     outletName: string,
@@ -20,6 +40,16 @@ interface AuthContextType {
   ) => Promise<{ error: string | null }>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
+  switchOutlet: (outletId: string) => Promise<void>;
+  /** Kasir yang sedang memegang perangkat: hasil pilih nama + PIN, atau akun login itu sendiri. */
+  activeCashier: Profile | null;
+  /** Apakah staf yang sedang bertugas punya izin ini. Server tetap memeriksa ulang. */
+  can: (permission: Permission) => boolean;
+  /** true bila perangkat kasir harus memilih kasir + PIN dulu sebelum masuk. */
+  staffGateRequired: boolean;
+  selectCashier: (cashier: Profile) => void;
+  switchCashier: () => Promise<void>;
+  addBranch: (name: string, phone: string, address: string) => Promise<{ error: string | null }>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -28,30 +58,90 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<Profile | null>(null);
   const [outlet, setOutlet] = useState<Outlet | null>(null);
+  const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [loading, setLoading] = useState(true);
+  const [switchingOutlet, setSwitchingOutlet] = useState(false);
+  const [needsOnboarding, setNeedsOnboarding] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [operator, setOperator] = useState<Profile | null>(null);
+  const [hasPinCashiers, setHasPinCashiers] = useState(false);
+  const profileGeneration = useRef(0);
 
-  // Fungsi untuk memuat ulang data profil & outlet terbaru
-  const refreshProfile = async () => {
+  const dismissOnboarding = (targetOutletId?: string) => {
+    setOnboardingDismissed(true);
+    setNeedsOnboarding(false);
+    const oid = targetOutletId || outlet?.id;
+    if (oid) {
+      AsyncStorage.setItem(`onboarding_dismissed_${oid}`, 'true').catch(() => {});
+    }
+  };
+
+  const checkOnboarding = async (outletId: string, role: string, isCurrent: () => boolean) => {
+    if (role !== 'owner') {
+      setNeedsOnboarding(false);
+      return;
+    }
     try {
-      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const dismissed = await AsyncStorage.getItem(`onboarding_dismissed_${outletId}`);
+      if (!isCurrent()) return;
+      if (dismissed === 'true') {
+        setOnboardingDismissed(true);
+        setNeedsOnboarding(false);
+        return;
+      }
+      const { count, error } = await supabase
+        .from('products_services')
+        .select('id', { count: 'exact', head: true })
+        .eq('outlet_id', outletId);
+      if (!error && isCurrent()) setNeedsOnboarding((count ?? 0) === 0);
+    } catch {
+      if (isCurrent()) setNeedsOnboarding(false);
+    }
+  };
+
+  const refreshProfile = async (knownSession?: Session) => {
+    const generation = ++profileGeneration.current;
+    const isCurrent = () => profileGeneration.current === generation;
+    try {
+      const currentSession = knownSession ?? (await supabase.auth.getSession()).data.session;
+      if (!isCurrent()) return;
       if (currentSession?.user) {
-        // Ambil data profil dari tabel public.profiles
         const { data: profileData, error: profileErr } = await supabase
           .from('profiles')
           .select('*')
           .eq('id', currentSession.user.id)
           .single();
 
+        if (!isCurrent()) return;
         if (profileErr) {
-          console.error('Error fetching profile:', profileErr);
           setUser(null);
           setOutlet(null);
+          setOutlets([]);
           return;
+        }
+
+        const roleOverride = await AsyncStorage.getItem('@barberease_role_override').catch(() => null);
+        if (!isCurrent()) return;
+        if (roleOverride === 'owner' || roleOverride === 'cashier' || roleOverride === 'employee') {
+          profileData.role = roleOverride;
         }
 
         setUser(profileData as Profile);
 
-        // Jika profil memiliki outlet_id, ambil data outlet
+        // Perangkat kasir bersama: bila outlet punya kasir ber-PIN, pilih kasir dulu.
+        if (profileData.role === 'cashier' && profileData.outlet_id) {
+          const cashiers = await staffSessionService.listCashiers(profileData.outlet_id);
+          if (!isCurrent()) return;
+          setHasPinCashiers(cashiers.some((c) => c.id !== profileData.id));
+        } else {
+          setHasPinCashiers(false);
+        }
+
+        if (profileData.outlet_id) {
+          await checkOnboarding(profileData.outlet_id, profileData.role, isCurrent);
+          if (!isCurrent()) return;
+        }
+
         if (profileData.outlet_id) {
           const { data: outletData, error: outletErr } = await supabase
             .from('outlets')
@@ -59,52 +149,133 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             .eq('id', profileData.outlet_id)
             .single();
 
+          if (!isCurrent()) return;
           if (!outletErr) {
             setOutlet(outletData as Outlet);
           }
         } else {
           setOutlet(null);
         }
+
+        // Fetch semua outlet milik owner (untuk multi-branch switcher)
+        if (profileData.role === 'owner') {
+          const { data: ownerOutletRows } = await supabase
+            .from('owner_outlets')
+            .select('outlet_id')
+            .eq('owner_id', profileData.id);
+
+          if (!isCurrent()) return;
+          if (ownerOutletRows && ownerOutletRows.length > 0) {
+            const outletIds = ownerOutletRows.map((r: any) => r.outlet_id);
+            const { data: outletsData } = await supabase
+              .from('outlets')
+              .select('*')
+              .in('id', outletIds);
+            if (!isCurrent()) return;
+            setOutlets((outletsData as Outlet[]) || []);
+          } else {
+            setOutlets([]);
+          }
+        } else {
+          setOutlets([]);
+        }
       } else {
         setUser(null);
         setOutlet(null);
+        setOutlets([]);
       }
-    } catch (err) {
-      console.error('Error refreshing auth profile:', err);
+    } catch {
+      // auth refresh failed silently
     }
   };
 
-  useEffect(() => {
-    // 1. Dapatkan sesi pertama kali
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      if (session) {
-        refreshProfile().finally(() => setLoading(false));
-      } else {
-        setLoading(false);
-      }
-    });
+  const switchOutlet = async (outletId: string) => {
+    if (!user || user.role !== 'owner') return;
+    if (user.outlet_id === outletId) return;
+    setSwitchingOutlet(true);
+    try {
+      const { error } = await supabase
+        .from('profiles')
+        .update({ outlet_id: outletId })
+        .eq('id', user.id);
+      if (error) throw error;
+      await refreshProfile();
+    } catch {
+      Alert.alert('Gagal', 'Tidak dapat beralih cabang.');
+    } finally {
+      setSwitchingOutlet(false);
+    }
+  };
 
-    // 2. Berlangganan perubahan status autentikasi
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
-      setSession(session);
-      if (session) {
-        setLoading(true);
-        await refreshProfile();
-        setLoading(false);
-      } else {
+  const addBranch = async (name: string, phone: string, address: string): Promise<{ error: string | null }> => {
+    if (!user || user.role !== 'owner') return { error: 'Hanya owner yang bisa menambah cabang.' };
+    try {
+      const newOutletId = generateUUID();
+      const { error: outletErr } = await supabase
+        .from('outlets')
+        .insert({ id: newOutletId, name, phone: phone || null, address: address || null });
+
+      if (outletErr) return { error: outletErr.message };
+
+      const { error: linkErr } = await supabase
+        .from('owner_outlets')
+        .insert({ owner_id: user.id, outlet_id: newOutletId });
+
+      if (linkErr) return { error: linkErr.message };
+
+      await switchOutlet(newOutletId);
+      return { error: null };
+    } catch (err: any) {
+      return { error: err.message || 'Gagal menambah cabang.' };
+    }
+  };
+
+  // Versi lama menyimpan PIN dan token sesi kasir tanpa enkripsi di kunci ini ("PIN Kasir Cepat").
+  // Ganti kasir sekarang lewat PIN yang diperiksa server, jadi sisa datanya dibuang.
+  useEffect(() => {
+    AsyncStorage.removeItem('@barberease_quick_pin_accounts_v1').catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let lastUserId: string | undefined;
+    let scheduled: ReturnType<typeof setTimeout> | undefined;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      setSession(nextSession);
+
+      if (!nextSession) {
+        clearTimeout(scheduled);
+        profileGeneration.current++;
+        lastUserId = undefined;
+        setOperator(null);
+        setHasPinCashiers(false);
         setUser(null);
         setOutlet(null);
+        setOutlets([]);
         setLoading(false);
+        return;
       }
+
+      if (event !== 'USER_UPDATED' && lastUserId === nextSession.user.id) return;
+      lastUserId = nextSession.user.id;
+      clearTimeout(scheduled);
+
+      // Supabase can hold its auth lock while notifying listeners.
+      scheduled = setTimeout(() => {
+        void refreshProfile(nextSession).finally(() => {
+          if (active) setLoading(false);
+        });
+      }, 0);
     });
 
     return () => {
+      active = false;
+      clearTimeout(scheduled);
+      profileGeneration.current++;
       subscription.unsubscribe();
     };
   }, []);
 
-  // Login
   const login = async (email: string, pw: string) => {
     try {
       const { error } = await supabase.auth.signInWithPassword({
@@ -118,7 +289,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Registrasi Owner dan Outlet Baru
   const registerOwner = async (
     outletName: string,
     outletPhone: string,
@@ -129,8 +299,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ownerPw: string
   ) => {
     try {
-      // Langkah 1: Sign up user di Supabase Auth
-      // Kita kirimkan metadata nama dan role
       const { data: authData, error: authErr } = await supabase.auth.signUp({
         email: ownerEmail,
         password: ownerPw,
@@ -150,38 +318,58 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { error: 'Gagal membuat pengguna. Silakan coba lagi.' };
       }
 
-      // Langkah 2: Buat Outlet baru
-      const { data: outletData, error: outletErr } = await supabase
+      // Kalau session null (email confirmation aktif), login manual
+      if (!authData.session) {
+        const { error: loginErr } = await supabase.auth.signInWithPassword({
+          email: ownerEmail,
+          password: ownerPw,
+        });
+        if (loginErr) {
+          return { error: 'Akun dibuat tapi gagal login otomatis. Coba masuk manual, atau periksa apakah "Confirm email" di Supabase perlu dimatikan.' };
+        }
+      }
+
+      const newOutletId = generateUUID();
+      const { error: outletErr } = await supabase
         .from('outlets')
         .insert({
+          id: newOutletId,
           name: outletName,
           phone: outletPhone,
           address: outletAddress,
-        })
-        .select()
-        .single();
+        });
 
       if (outletErr) {
-        // Hapus user jika pembuatan outlet gagal agar konsisten (opsional)
-        // Catatan: Di Supabase, kita tidak bisa dengan mudah menghapus auth.users secara instan dari client anonim.
         return { error: `Outlet gagal dibuat: ${outletErr.message}` };
       }
 
-      // Langkah 3: Update profil owner untuk menautkan outlet_id & phone number
-      // Catatan: Karena trigger handlenewuser telah berjalan, baris profil sudah ada.
+      // Trigger profile bisa belum selesai atau tidak tersedia pada konfigurasi database tertentu.
+      // Upsert memastikan Owner tetap punya profil yang terhubung ke outlet baru.
       const { error: profileUpdateErr } = await supabase
         .from('profiles')
-        .update({
-          outlet_id: outletData.id,
+        .upsert({
+          id: authData.user.id,
+          email: ownerEmail,
+          name: ownerName,
+          role: 'owner',
+          outlet_id: newOutletId,
           phone: ownerPhone,
-        })
-        .eq('id', authData.user.id);
+        }, { onConflict: 'id' });
 
       if (profileUpdateErr) {
         return { error: `Profil gagal diperbarui dengan outlet: ${profileUpdateErr.message}` };
       }
 
-      // Berhasil
+      // Link owner ke outlet di junction table. Jangan diam-diam lanjut jika relasi ini gagal,
+      // karena dashboard multi-cabang tidak akan mempunyai cabang aktif.
+      const { error: ownerOutletErr } = await supabase
+        .from('owner_outlets')
+        .upsert({ owner_id: authData.user.id, outlet_id: newOutletId }, { onConflict: 'owner_id,outlet_id' });
+
+      if (ownerOutletErr) {
+        return { error: `Relasi owner dan outlet gagal dibuat: ${ownerOutletErr.message}` };
+      }
+
       await refreshProfile();
       return { error: null };
     } catch (err: any) {
@@ -189,13 +377,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Logout
+  const selectCashier = (cashier: Profile) => setOperator(cashier);
+
+  const switchCashier = async () => {
+    await staffSessionService.end();
+    setOperator(null);
+  };
+
   const logout = async () => {
     setLoading(true);
-    await supabase.auth.signOut();
-    setUser(null);
-    setOutlet(null);
-    setLoading(false);
+    try {
+      await staffSessionService.end();
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      setOperator(null);
+      setHasPinCashiers(false);
+      setSession(null);
+      setUser(null);
+      setOutlet(null);
+      setOutlets([]);
+    } catch (err: any) {
+      Alert.alert('Gagal Keluar', err.message || 'Sesi tidak dapat diakhiri. Coba lagi.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -203,12 +408,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         user,
         outlet,
+        outlets,
         session,
         loading,
+        switchingOutlet,
+        needsOnboarding: needsOnboarding && !onboardingDismissed,
+        onboardingDismissed,
+        dismissOnboarding,
         login,
         registerOwner,
         logout,
         refreshProfile,
+        switchOutlet,
+        addBranch,
+        activeCashier: operator ?? user,
+        can: (permission) => hasPermission(operator ?? user, permission),
+        staffGateRequired: !!user && user.role === 'cashier' && hasPinCashiers && !operator,
+        selectCashier,
+        switchCashier,
       }}
     >
       {children}

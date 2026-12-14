@@ -1,0 +1,21 @@
+# EAS Build ignore file
+node_modules/
+.expo/
+dist/
+dist-desktop/
+web-build/
+release/
+admin-dashboard/
+docs/
+.superpowers/
+.claude/
+.kilo/
+*.zip
+*.exe
+*.apk
+*.blockmap
+*.7z
+*.sql
+promo-site/
+supabase/
+scripts/

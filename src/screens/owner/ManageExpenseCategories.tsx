@@ -1,39 +1,26 @@
-import React, { useEffect, useState } from 'react';
-import { View, StyleSheet, FlatList } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import {
-  Text,
-  Button,
-  FAB,
-  Dialog,
-  Portal,
-  TextInput,
-  List,
-  IconButton,
-  ActivityIndicator,
-  useTheme,
-} from 'react-native-paper';
+import React, { useEffect, useState, useCallback } from 'react';
+import { View, Alert, TouchableOpacity } from 'react-native';
+import { Text, ActivityIndicator } from 'react-native-paper';
 import { supabase } from '../../config/supabase';
 import { useAuth } from '../../context/AuthContext';
 import { useAppTheme } from '../../context/ThemeContext';
-import { COLORS } from '../../constants/theme';
+import { TYPE } from '../../constants/typography';
 import { ExpenseCategory } from '../../types';
+import { ListScreenShell, ListRow, EmptyState, Sheet, FormField, SkeletonRows } from '../../components';
 
 export const ManageExpenseCategories: React.FC<{ navigation: any }> = ({ navigation }) => {
   const { user } = useAuth();
-  const theme = useTheme();
   const { colors } = useAppTheme();
 
   const [categories, setCategories] = useState<ExpenseCategory[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Dialog States
-  const [visible, setVisible] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const fetchCategories = async () => {
+  const fetchCategories = useCallback(async () => {
     if (!user?.outlet_id) return;
     setLoading(true);
     try {
@@ -45,18 +32,18 @@ export const ManageExpenseCategories: React.FC<{ navigation: any }> = ({ navigat
 
       if (error) throw error;
       setCategories((data as ExpenseCategory[]) || []);
-    } catch (err) {
-      console.error('Error fetching expense categories:', err);
+    } catch {
+      Alert.alert('Gagal', 'Tidak dapat memuat kategori pengeluaran.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [user?.outlet_id]);
 
   useEffect(() => {
     fetchCategories();
-  }, [user]);
+  }, [fetchCategories]);
 
-  const handleOpenDialog = (cat?: ExpenseCategory) => {
+  const openForm = (cat?: ExpenseCategory) => {
     if (cat) {
       setEditId(cat.id);
       setName(cat.name);
@@ -64,17 +51,11 @@ export const ManageExpenseCategories: React.FC<{ navigation: any }> = ({ navigat
       setEditId(null);
       setName('');
     }
-    setVisible(true);
-  };
-
-  const handleCloseDialog = () => {
-    setVisible(false);
-    setEditId(null);
+    setFormOpen(true);
   };
 
   const handleSave = async () => {
     if (!name.trim() || !user?.outlet_id) return;
-
     setSaving(true);
     try {
       const payload = {
@@ -92,148 +73,91 @@ export const ManageExpenseCategories: React.FC<{ navigation: any }> = ({ navigat
         const { error } = await supabase.from('expense_categories').insert(payload);
         if (error) throw error;
       }
-      handleCloseDialog();
+      setFormOpen(false);
       fetchCategories();
-    } catch (err) {
-      console.error('Error saving expense category:', err);
+    } catch {
+      Alert.alert('Gagal', 'Tidak dapat menyimpan kategori.');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async (id: string) => {
-    try {
-      const { error } = await supabase.from('expense_categories').delete().eq('id', id);
-      if (error) throw error;
-      fetchCategories();
-    } catch (err) {
-      console.error('Error deleting expense category:', err);
-    }
+  const handleDelete = (id: string) => {
+    Alert.alert('Hapus Kategori', 'Yakin ingin menghapus kategori ini?', [
+      { text: 'Batal', style: 'cancel' },
+      {
+        text: 'Hapus',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            const { error } = await supabase.from('expense_categories').delete().eq('id', id);
+            if (error) throw error;
+            fetchCategories();
+          } catch {
+            Alert.alert('Gagal', 'Tidak dapat menghapus kategori.');
+          }
+        },
+      },
+    ]);
   };
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
-      {/* Header */}
-      <View style={[styles.header, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
-        <IconButton icon="arrow-left" size={24} onPress={() => navigation.goBack()} />
-        <Text variant="titleLarge" style={[styles.headerTitle, { color: colors.text }]}>
-          Kategori Pengeluaran
-        </Text>
-      </View>
-
+    <ListScreenShell
+      title="Kategori Pengeluaran"
+      subtitle={`${categories.length} kategori`}
+      stats={[
+        { label: 'Kategori', value: String(categories.length) },
+        { label: 'Terpakai bulan ini', value: '0' },
+      ]}
+      onAdd={() => openForm()}
+      onRefresh={fetchCategories}
+      refreshing={loading}
+    >
       {loading ? (
-        <ActivityIndicator style={styles.centered} size="large" />
+        <SkeletonRows rows={3} />
+      ) : categories.length === 0 ? (
+        <EmptyState icon="label-multiple-outline" message="Belum ada kategori pengeluaran" />
       ) : (
-        <FlatList
-          data={categories}
-          keyExtractor={item => item.id}
-          contentContainerStyle={styles.listContainer}
-          renderItem={({ item }) => (
-            <List.Item
-              title={item.name}
-              left={props => <List.Icon {...props} icon="tag" color="#e53935" />}
-              right={() => (
-                <View style={styles.actionRow}>
-                  <IconButton icon="pencil" size={20} onPress={() => handleOpenDialog(item)} />
-                  <IconButton
-                    icon="delete"
-                    iconColor={theme.colors.error}
-                    size={20}
-                    onPress={() => handleDelete(item.id)}
-                  />
-                </View>
-              )}
-              style={[styles.listItem, { backgroundColor: colors.surface }]}
-            />
-          )}
-          ListEmptyComponent={
-            <View style={styles.emptyContainer}>
-              <Text style={[styles.emptyText, { color: colors.textSecondary }]}>Belum ada kategori pengeluaran. Klik + untuk menambahkan.</Text>
-            </View>
-          }
-        />
+        categories.map((cat) => (
+          <ListRow
+            key={cat.id}
+            icon="label-multiple-outline"
+            title={cat.name}
+            meta=""
+            onPress={() => openForm(cat)}
+          />
+        ))
       )}
 
-      {/* dialog Portal */}
-      <Portal>
-        <Dialog visible={visible} onDismiss={handleCloseDialog}>
-          <Dialog.Title>{editId ? 'Ubah Kategori Pengeluaran' : 'Tambah Kategori Pengeluaran Baru'}</Dialog.Title>
-          <Dialog.Content>
-            <TextInput
-              label="Nama Kategori Pengeluaran *"
-              value={name}
-              onChangeText={setName}
-              mode="outlined"
-              style={styles.input}
-            />
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={handleCloseDialog} disabled={saving}>
-              Batal
-            </Button>
-            <Button onPress={handleSave} loading={saving} disabled={saving || !name.trim()}>
-              Simpan
-            </Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
-
-      <FAB icon="plus" style={styles.fab} onPress={() => handleOpenDialog()} />
-    </SafeAreaView>
+      <Sheet
+        visible={formOpen}
+        onClose={() => setFormOpen(false)}
+        title={editId ? 'Ubah Kategori Pengeluaran' : 'Tambah Kategori Pengeluaran'}
+        footer={
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <TouchableOpacity
+              style={{ flex: 1, borderWidth: 1, borderColor: colors.border, borderRadius: 14, paddingVertical: 15, alignItems: 'center' }}
+              onPress={() => setFormOpen(false)}
+            >
+              <Text style={[TYPE.body, { color: colors.text }]}>Batal</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={{ flex: 1.6, backgroundColor: colors.accent, borderRadius: 14, paddingVertical: 15, alignItems: 'center', opacity: saving ? 0.7 : 1 }}
+              onPress={handleSave}
+              disabled={saving || !name.trim()}
+            >
+              {saving ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Text style={[TYPE.body, { color: '#FFFFFF' }]}>Simpan</Text>}
+            </TouchableOpacity>
+          </View>
+        }
+      >
+        <FormField label="NAMA KATEGORI" value={name} onChangeText={setName} placeholder="Contoh: Listrik, Sewa" />
+        {editId && (
+          <TouchableOpacity onPress={() => { setFormOpen(false); handleDelete(editId); }} style={{ marginTop: 8 }}>
+            <Text style={[TYPE.body, { color: colors.error, textAlign: 'center' }]}>Hapus kategori ini</Text>
+          </TouchableOpacity>
+        )}
+      </Sheet>
+    </ListScreenShell>
   );
 };
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#F5F7FA',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-    backgroundColor: '#ffffff',
-    borderBottomWidth: 1,
-    borderBottomColor: '#eee',
-  },
-  headerTitle: {
-    fontWeight: 'bold',
-    marginLeft: 10,
-  },
-  listContainer: {
-    padding: 10,
-    paddingBottom: 80,
-  },
-  listItem: {
-    backgroundColor: '#ffffff',
-    borderRadius: 8,
-    marginBottom: 8,
-    elevation: 1,
-  },
-  actionRow: {
-    flexDirection: 'row',
-  },
-  centered: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  emptyContainer: {
-    padding: 40,
-    alignItems: 'center',
-  },
-  emptyText: {
-    color: '#888',
-    textAlign: 'center',
-  },
-  fab: {
-    position: 'absolute',
-    margin: 16,
-    right: 0,
-    bottom: 36,
-    backgroundColor: COLORS.accent,
-  },
-  input: {
-    marginBottom: 12,
-  },
-});

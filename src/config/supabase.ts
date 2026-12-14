@@ -6,9 +6,9 @@ import { createClient } from '@supabase/supabase-js';
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL || '';
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || '';
 
-if (!supabaseUrl || !supabaseAnonKey) {
+if (__DEV__ && (!supabaseUrl || !supabaseAnonKey)) {
   console.warn(
-    'Peringatan: Variabel lingkungan EXPO_PUBLIC_SUPABASE_URL dan EXPO_PUBLIC_SUPABASE_ANON_KEY belum dikonfigurasi. Silakan buat file .env di root proyek.'
+    'Peringatan: EXPO_PUBLIC_SUPABASE_URL / EXPO_PUBLIC_SUPABASE_ANON_KEY belum dikonfigurasi.'
   );
 }
 
@@ -21,8 +21,9 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   },
 });
 
-export const supabaseAdmin = createClient(supabaseUrl, supabaseAnonKey, {
+export const supabaseDetached = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
+    storageKey: 'sb_detached_key',
     autoRefreshToken: false,
     persistSession: false,
   },

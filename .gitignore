@@ -40,3 +40,17 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# build output
+release/
+dist-desktop/
+
+# dangerous SQL scripts (dev/testing only)
+disable_rls.sql
+seed_dummy_data.sql
+
+# database dumps (contain customer data)
+backups/
+
+# Supabase CLI (tautan proyek lokal)
+supabase/.temp/

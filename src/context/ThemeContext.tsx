@@ -1,7 +1,20 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import { useColorScheme } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { LIGHT_COLORS, DARK_COLORS, ColorScheme, createAppTheme } from '../constants/theme';
+import {
+  LIGHT_COLORS,
+  DARK_COLORS,
+  ColorScheme,
+  createAppTheme,
+  CurrencyCode,
+  AppLanguage,
+  CurrencyConfig,
+  CURRENCIES,
+  getAppCurrency,
+  getAppLanguage,
+  setAppLocale,
+  subscribeLocaleChange,
+} from '../constants/theme';
 
 type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -11,6 +24,9 @@ interface ThemeContextType {
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
   paperTheme: ReturnType<typeof createAppTheme>;
+  currency: CurrencyConfig;
+  language: AppLanguage;
+  setLocale: (currency: CurrencyCode, language: AppLanguage) => Promise<void>;
 }
 
 const ThemeContext = createContext<ThemeContextType>({
@@ -19,6 +35,9 @@ const ThemeContext = createContext<ThemeContextType>({
   mode: 'light',
   setMode: () => {},
   paperTheme: createAppTheme(false),
+  currency: CURRENCIES.IDR,
+  language: 'id',
+  setLocale: async () => {},
 });
 
 const THEME_KEY = '@barberease_theme';
@@ -27,6 +46,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const systemScheme = useColorScheme();
   const [mode, setModeState] = useState<ThemeMode>('light');
   const [loaded, setLoaded] = useState(false);
+  const [localeTick, setLocaleTick] = useState(0);
 
   useEffect(() => {
     AsyncStorage.getItem(THEME_KEY).then(val => {
@@ -35,12 +55,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       setLoaded(true);
     });
+    const unsub = subscribeLocaleChange(() => {
+      setLocaleTick((t) => t + 1);
+    });
+    return unsub;
   }, []);
 
-  const setMode = (newMode: ThemeMode) => {
+  const setMode = useCallback((newMode: ThemeMode) => {
     setModeState(newMode);
     AsyncStorage.setItem(THEME_KEY, newMode);
-  };
+  }, []);
+
+  const setLocale = useCallback(async (curr: CurrencyCode, lang: AppLanguage) => {
+    await setAppLocale(curr, lang);
+  }, []);
 
   const isDark = useMemo(() => {
     if (mode === 'system') return systemScheme === 'dark';
@@ -49,8 +77,13 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const colors = isDark ? DARK_COLORS : LIGHT_COLORS;
   const paperTheme = useMemo(() => createAppTheme(isDark), [isDark]);
+  const currency = useMemo(() => getAppCurrency(), [localeTick]);
+  const language = useMemo(() => getAppLanguage(), [localeTick]);
 
-  const value = useMemo(() => ({ colors, isDark, mode, setMode, paperTheme }), [colors, isDark, mode, paperTheme]);
+  const value = useMemo(
+    () => ({ colors, isDark, mode, setMode, paperTheme, currency, language, setLocale }),
+    [colors, isDark, mode, setMode, paperTheme, currency, language, setLocale]
+  );
 
   if (!loaded) return null;
 

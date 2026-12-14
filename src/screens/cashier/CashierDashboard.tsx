@@ -1,5 +1,6 @@
-import React, { useState, useCallback } from 'react';
-import { View, StyleSheet, ScrollView, TouchableOpacity, useWindowDimensions } from 'react-native';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
+import { View, StyleSheet, ScrollView, TouchableOpacity, useWindowDimensions, Alert, RefreshControl } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Text } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -7,126 +8,221 @@ import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../config/supabase';
 import { useAppTheme } from '../../context/ThemeContext';
-import { COLORS, formatRupiah } from '../../constants/theme';
+import { formatRupiah } from '../../constants/theme';
+import { FONTS, TYPE } from '../../constants/typography';
+import { ClosingShiftModal, OpeningShiftModal, IconTile, BarberPoleStripe } from '../../components';
+import { shiftService } from '../../services/shiftService';
 
 export const CashierDashboard: React.FC = () => {
-  const { user, outlet } = useAuth();
+  const { user, outlet, activeCashier, switchCashier } = useAuth();
+  const canSwitchCashier = !!activeCashier && !!user && user.role === 'cashier' && activeCashier.id !== user.id;
   const navigation = useNavigation<any>();
   const { colors } = useAppTheme();
   const { width: windowWidth } = useWindowDimensions();
-
   const isTablet = windowWidth >= 600;
 
   const [todayRevenue, setTodayRevenue] = useState(0);
   const [todayCount, setTodayCount] = useState(0);
+  const [openingCashAmount, setOpeningCashAmount] = useState<number | null>(null);
+  const [closingOpen, setClosingOpen] = useState(false);
+  const [openingOpen, setOpeningOpen] = useState(false);
+  const lastFetchRef = useRef(0);
 
-  const fetchTodaySummary = async () => {
+  const fetchTodaySummary = useCallback(async (force = false) => {
     if (!user?.outlet_id) return;
+    if (!force && Date.now() - lastFetchRef.current < 15000) return;
     try {
-      const today = new Date().toISOString().split('T')[0];
-      const { data, error } = await supabase
-        .from('transactions')
-        .select('total_amount')
-        .eq('outlet_id', user.outlet_id)
-        .eq('status', 'success')
-        .gte('created_at', `${today}T00:00:00Z`)
-        .lte('created_at', `${today}T23:59:59Z`);
+      const now = new Date();
+      const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).toISOString();
+      const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).toISOString();
+      
+      const [txRes, storedCash] = await Promise.all([
+        supabase
+          .from('transactions')
+          .select('total_amount')
+          .eq('outlet_id', user.outlet_id)
+          .eq('status', 'success')
+          .gte('created_at', startOfDay)
+          .lte('created_at', endOfDay),
+        shiftService.current(),
+      ]);
 
-      if (!error && data) {
-        setTodayRevenue(data.reduce((sum, item) => sum + Number(item.total_amount), 0));
-        setTodayCount(data.length);
+      if (!txRes.error && txRes.data) {
+        setTodayRevenue(txRes.data.reduce((sum, item) => sum + Number(item.total_amount), 0));
+        setTodayCount(txRes.data.length);
+        lastFetchRef.current = Date.now();
       }
-    } catch (err) {
-      console.error(err);
-    }
-  };
 
-  useFocusEffect(
-    useCallback(() => {
-      fetchTodaySummary();
-    }, [user])
-  );
+      // Status kasir dibaca dari server (shift yang sedang terbuka), bukan dari perangkat.
+      if (storedCash.ok) setOpeningCashAmount(storedCash.data ? Number(storedCash.data.opening_cash) : null);
+    } catch {
+      Alert.alert('Gagal', 'Tidak dapat memuat data hari ini.');
+    }
+  }, [user?.outlet_id]);
+
+  useFocusEffect(useCallback(() => { fetchTodaySummary(false); }, [fetchTodaySummary]));
+
+  const userName = activeCashier?.name?.split(' ')[0] || 'Kasir';
+  const initials = (activeCashier?.name || 'K').split(' ').map((w: string) => w[0]).join('').substring(0, 2).toUpperCase();
 
   const menus = [
-    { title: 'Kasir POS', icon: 'calculator-variant-outline', color: '#E8F5E9', iconColor: '#43A047', route: 'POS' },
-    { title: 'Pelanggan', icon: 'account-heart-outline', color: '#F1F8E9', iconColor: '#2E7D32', route: 'ManageCustomers' },
-    { title: 'Antrean &\nBooking', icon: 'human-queue', color: '#FFF8E1', iconColor: '#FFB300', route: 'BookingQueue' },
-    { title: 'Catat\nPengeluaran', icon: 'wallet-outline', color: '#FFEBEE', iconColor: '#E53935', route: 'RecordExpense' },
-    { title: 'Cetak Ulang\nTransaksi', icon: 'receipt-text-outline', color: '#E3F2FD', iconColor: '#1E88E5', route: 'ReprintReceipt' },
-    { title: 'Kehadiran', icon: 'badge-account-outline', color: '#E0F2F1', iconColor: '#00897B', route: 'Attendance' },
+    { title: 'Pelanggan', icon: 'account-circle-outline', route: 'ManageCustomers' },
+    { title: 'Antrean &\nBooking', icon: 'human-queue', route: 'BookingQueue' },
+    { title: 'Catat\nPengeluaran', icon: 'wallet-outline', route: 'RecordExpense' },
+    { title: 'Cetak Ulang\nStruk', icon: 'receipt-text-outline', route: 'ReprintReceipt' },
+    { title: 'Kehadiran', icon: 'fingerprint', route: 'Attendance' },
+    { title: 'Kelola\nStok', icon: 'package-variant-closed', route: 'ManageProducts' },
+    { title: 'Bahan\nHabis Pakai', icon: 'flask-outline', route: 'ManageInternalSupplies' },
+    { title: 'Modal Awal\nKasir', icon: 'cash-fast', action: () => setOpeningOpen(true) },
+    { title: 'Tutup\nKasir', icon: 'cash-register', action: () => setClosingOpen(true) },
   ];
-
-  const menuItemWidth = isTablet ? '16.66%' : '33.33%';
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={['top']}>
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={{ paddingBottom: 120 }}
+        showsVerticalScrollIndicator={false}
+        refreshControl={<RefreshControl refreshing={false} onRefresh={() => fetchTodaySummary(true)} />}
+      >
+        <View style={styles.centerWrapper}>
+          {/* Header */}
         <View style={styles.header}>
-          <Text style={[styles.headerTitle, { color: colors.text }]}>Beranda Kasir</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+            <View style={{ position: 'relative' }}>
+              <View style={[styles.avatar, { backgroundColor: colors.text }]}>
+                <Text style={{ fontSize: 15, fontWeight: '700', color: colors.surface, fontFamily: FONTS.sansBold }}>{initials}</Text>
+              </View>
+              <View style={[styles.avatarBadge, { backgroundColor: colors.accent, borderColor: colors.background }]}>
+                <MaterialCommunityIcons name="cash-register" size={10} color="#FFFFFF" />
+              </View>
+            </View>
+            <View style={{ marginLeft: 12, flex: 1 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text style={[{ ...TYPE.bodyMuted }, { color: colors.textSecondary }]}>Halo, {userName}</Text>
+                <View style={{ backgroundColor: colors.fill, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                  <Text style={[TYPE.monoXs, { color: colors.accent, fontSize: 10, fontWeight: '700' }]}>KASIR SIAGA</Text>
+                </View>
+              </View>
+              <Text style={[{ ...TYPE.title }, { color: colors.text }]}>{outlet?.name || 'Outlet'}</Text>
+            </View>
+          </View>
+          {canSwitchCashier && (
+            <TouchableOpacity
+              onPress={switchCashier}
+              accessibilityRole="button"
+              accessibilityLabel="Ganti kasir"
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface }}
+            >
+              <MaterialCommunityIcons name="account-switch-outline" size={16} color={colors.text} />
+              <Text style={[TYPE.labelSemiBold, { color: colors.text }]}>Ganti kasir</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
-        {/* Summary Card */}
-        <View style={[styles.summaryCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.outletName, { color: colors.text }]}>{outlet?.name || 'Outlet'}</Text>
-            <View style={styles.statsRow}>
-              <View style={styles.statItem}>
-                <Text style={[styles.statLabel, { color: colors.textSecondary }]}>Pendapatan Hari Ini</Text>
-                <Text style={[styles.statValue, { color: colors.text }]}>{formatRupiah(todayRevenue)}</Text>
-              </View>
-              <View style={styles.statItem}>
-                <Text style={[styles.statLabel, { color: colors.textSecondary }]}>Transaksi Hari Ini</Text>
-                <Text style={[styles.statValueSmall, { color: colors.text }]}>{todayCount}</Text>
-              </View>
+        {/* Hero Card with Barber Pole & Gold Trim */}
+        <View style={[styles.heroCard, { backgroundColor: '#18181B', borderColor: 'rgba(212,175,55,0.3)', borderWidth: 1 }]}>
+          <BarberPoleStripe height={4} style={{ marginBottom: 14 }} />
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <MaterialCommunityIcons name="cash-multiple" size={16} color={colors.accent} />
+              <Text style={[{ ...TYPE.labelXs }, { color: '#A1A1AA', letterSpacing: 0.5 }]}>PENDAPATAN KASIR HARI INI</Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => setOpeningOpen(true)}
+              activeOpacity={0.8}
+              style={{
+                backgroundColor: openingCashAmount !== null ? 'rgba(22,163,74,0.18)' : 'rgba(234,88,12,0.22)',
+                borderColor: openingCashAmount !== null ? 'rgba(22,163,74,0.5)' : 'rgba(234,88,12,0.6)',
+                borderWidth: 1,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 8,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+              }}
+            >
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: openingCashAmount !== null ? '#22C55E' : '#F97316' }} />
+              <Text style={[TYPE.monoXs, { color: openingCashAmount !== null ? '#86EFAC' : '#FDBA74', fontWeight: '700', fontSize: 10 }]}>
+                {openingCashAmount !== null ? `SHIFT BUKA · ${formatRupiah(openingCashAmount)}` : 'KASIR BELUM DIBUKA'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          <Text style={[styles.heroAmount, { fontFamily: FONTS.monoSemiBold, color: '#FFFFFF', marginTop: 6 }]}>
+            {formatRupiah(todayRevenue)}
+          </Text>
+
+          <View style={[styles.heroDivider, { backgroundColor: 'rgba(255,255,255,0.1)' }]} />
+          <View style={{ flexDirection: 'row' }}>
+            <View style={styles.heroStat}>
+              <Text style={[{ ...TYPE.label }, { color: '#A1A1AA' }]}>Total Transaksi</Text>
+              <Text style={[{ ...TYPE.monoTitle }, { color: '#FFFFFF' }]}>{todayCount} transaksi</Text>
+            </View>
+            <View style={[styles.heroStat, { alignItems: 'flex-end' }]}>
+              <Text style={[{ ...TYPE.label }, { color: '#A1A1AA' }]}>Meja Kasir</Text>
+              <Text style={[{ ...TYPE.monoTitle }, { color: colors.accent }]}>Siap Transaksi</Text>
             </View>
           </View>
         </View>
 
-        {/* Menu Grid */}
-        <Text style={[styles.sectionTitle, { color: colors.text }]}>Menu</Text>
-        <View style={styles.menuGrid}>
-          {menus.map((item, index) => (
+        {/* Open POS */}
+        <TouchableOpacity
+          style={[styles.openPosBtn, { backgroundColor: colors.accent }]}
+          activeOpacity={0.8}
+          onPress={() => navigation.navigate('POS')}
+        >
+          <MaterialCommunityIcons name="point-of-sale" size={26} color="#FFFFFF" />
+          <View style={{ flex: 1, marginLeft: 14 }}>
+            <Text style={[{ ...TYPE.title }, { color: '#FFFFFF' }]}>Buka Kasir (POS)</Text>
+            <Text style={[{ ...TYPE.label }, { color: 'rgba(255,255,255,0.85)' }]}>Mulai transaksi potong rambut & grooming</Text>
+          </View>
+          <MaterialCommunityIcons name="arrow-right" size={22} color="#FFFFFF" />
+        </TouchableOpacity>
+
+        {/* Menu */}
+        <Text style={[{ ...TYPE.overline }, { color: colors.textLight, paddingHorizontal: 18, marginTop: 22, marginBottom: 10 }]}>MENU</Text>
+        <View style={styles.menuRow}>
+          {menus.map((item) => (
             <TouchableOpacity
-              key={index}
-              style={[styles.menuItem, { width: menuItemWidth }]}
+              key={item.title}
+              style={[styles.menuTile, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}
               activeOpacity={0.7}
-              onPress={() => navigation.navigate(item.route)}
+              onPress={() => {
+                if ('action' in item && item.action) item.action();
+                else if ('route' in item && item.route) navigation.navigate(item.route);
+              }}
             >
-              <View style={[styles.menuIcon, { backgroundColor: item.color }]}>
-                <MaterialCommunityIcons name={item.icon as any} size={26} color={item.iconColor} />
-              </View>
-              <Text style={[styles.menuLabel, { color: colors.textSecondary }]} numberOfLines={2}>{item.title}</Text>
+              <IconTile icon={item.icon} size={23} tileSize={46} radius={15} />
+              <Text style={[styles.menuTileLabel, { color: colors.text, fontFamily: FONTS.sansSemiBold }]} numberOfLines={2}>{item.title}</Text>
             </TouchableOpacity>
           ))}
         </View>
+        </View>
       </ScrollView>
+      <ClosingShiftModal visible={closingOpen} onClose={() => setClosingOpen(false)} onChanged={() => fetchTodaySummary(true)} />
+      <OpeningShiftModal
+        visible={openingOpen}
+        onClose={() => setOpeningOpen(false)}
+        onSuccess={() => fetchTodaySummary(true)}
+      />
     </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: COLORS.background },
-  scrollContent: { paddingBottom: 30 },
-  header: { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 8 },
-  headerTitle: { fontSize: 24, fontWeight: 'bold', color: COLORS.text },
-  summaryCard: {
-    backgroundColor: COLORS.surface,
-    marginHorizontal: 16,
-    borderRadius: 14,
-    padding: 16,
-    marginBottom: 20,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  outletName: { fontSize: 20, fontWeight: 'bold', color: COLORS.text, marginBottom: 12 },
-  statsRow: { flexDirection: 'row', gap: 0 },
-  statItem: { flex: 1, paddingVertical: 4 },
-  statLabel: { fontSize: 11, color: COLORS.textSecondary },
-  statValue: { fontSize: 16, fontWeight: '700', color: COLORS.text, marginTop: 2 },
-  statValueSmall: { fontSize: 16, fontWeight: '700', color: COLORS.text, marginTop: 2 },
-  sectionTitle: { fontSize: 18, fontWeight: 'bold', color: COLORS.text, paddingHorizontal: 20, marginBottom: 12 },
-  menuGrid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 12 },
-  menuItem: { alignItems: 'center', paddingVertical: 12, paddingHorizontal: 4 },
-  menuIcon: { width: 52, height: 52, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginBottom: 6 },
-  menuLabel: { fontSize: 11, color: COLORS.textSecondary, textAlign: 'center', lineHeight: 14 },
+  container: { flex: 1 },
+  centerWrapper: { maxWidth: 680, width: '100%', alignSelf: 'center' },
+  header: { paddingHorizontal: 18, paddingTop: 16, paddingBottom: 14, flexDirection: 'row', alignItems: 'center' },
+  avatar: { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+  avatarBadge: { position: 'absolute', right: -2, bottom: -2, width: 18, height: 18, borderRadius: 9, borderWidth: 2, alignItems: 'center', justifyContent: 'center' },
+  heroCard: { marginHorizontal: 18, borderRadius: 22, padding: 20, marginBottom: 14 },
+  heroAmount: { fontSize: 32, fontWeight: '600', marginTop: 8, letterSpacing: -0.64 },
+  heroDivider: { height: 1, marginVertical: 18 },
+  heroStat: { flex: 1 },
+  openPosBtn: { marginHorizontal: 18, borderRadius: 18, padding: 18, flexDirection: 'row', alignItems: 'center' },
+  menuRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 18 },
+  menuTile: { flexBasis: '30%', flexGrow: 1, minWidth: 96, borderWidth: 1, borderRadius: 16, paddingVertical: 14, paddingHorizontal: 10, alignItems: 'center' },
+  menuTileLabel: { fontSize: 12, fontWeight: '600', textAlign: 'center', marginTop: 8, lineHeight: 16 },
 });
